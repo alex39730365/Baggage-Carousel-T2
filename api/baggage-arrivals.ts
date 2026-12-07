@@ -60,7 +60,15 @@ const successCacheControl = () => "private, no-cache, no-store, must-revalidate"
 const cdnCacheControlOnly = () => "no-store";
 
 const SNAPSHOT_CACHE_KEY = "snapshot-v1";
-const ROWS_PER_PAGE = 1000;
+/** 1000행 요청은 공공데이터 측 SERVICETIMEOUT(30s)이 잦고, 300행은 ~2s 내 응답 */
+const ROWS_PER_PAGE = 300;
+/**
+ * 공공데이터 API는 요청의 상당수가 ~1.5s 내 응답하거나 30s 뒤 SERVICETIMEOUT(504)으로 끝난다.
+ * 응답이 늦으면 같은 요청을 겹쳐 보내고 먼저 성공한 응답을 사용한다.
+ */
+const HEDGE_INTERVAL_MS = 2_000;
+const HEDGE_MAX_ATTEMPTS = 8;
+const HEDGE_DEADLINE_MS = 20_000;
 const MAX_PAGE_PER_DAY = 15;
 const SEARCH_DAYS = [0, 1, 2] as const;
 
@@ -144,7 +152,7 @@ function decompressBody(buffer: Buffer, encoding?: string): Buffer {
 
 function requestOnce(
   url: string,
-  init?: { method?: string; headers?: Record<string, string>; timeout?: number }
+  init?: { method?: string; headers?: Record<string, string>; timeout?: number; signal?: AbortSignal }
 ): Promise<MinimalResponse> {
   return new Promise((resolve, reject) => {
     const u = new URL(url);
@@ -188,6 +196,59 @@ function requestOnce(
       req.destroy(new Error(`Request timeout after ${timeout}ms for ${url}`));
     });
     req.on("close", () => clearTimeout(timer));
+    init?.signal?.addEventListener("abort", () => req.destroy(new Error("Request aborted")), { once: true });
+  });
+}
+
+/** `HEDGE_INTERVAL_MS`마다 동일 요청을 추가로 보내고 첫 2xx 응답을 반환, 나머지는 중단 */
+function hedgedRequest(url: string, headers?: Record<string, string>): Promise<MinimalResponse> {
+  return new Promise((resolve, reject) => {
+    const controller = new AbortController();
+    let started = 0;
+    let settled = 0;
+    let done = false;
+    let lastFailure: MinimalResponse | Error | undefined;
+    let launchTimer: ReturnType<typeof setTimeout> | undefined;
+
+    const finish = (fn: () => void) => {
+      if (done) return;
+      done = true;
+      clearTimeout(launchTimer);
+      clearTimeout(deadline);
+      controller.abort();
+      fn();
+    };
+    const fail = () => {
+      if (lastFailure && !(lastFailure instanceof Error)) {
+        const res = lastFailure;
+        finish(() => resolve(res));
+      } else {
+        const err = lastFailure ?? new Error(`Request timeout after ${HEDGE_DEADLINE_MS}ms for ${url}`);
+        finish(() => reject(err));
+      }
+    };
+    const launch = () => {
+      if (done || started >= HEDGE_MAX_ATTEMPTS) return;
+      started++;
+      requestOnce(url, { headers, timeout: HEDGE_DEADLINE_MS, signal: controller.signal }).then(
+        (res) => {
+          settled++;
+          if (res.ok) return finish(() => resolve(res));
+          lastFailure = res;
+          if (settled >= HEDGE_MAX_ATTEMPTS) fail();
+          else launch();
+        },
+        (err: unknown) => {
+          settled++;
+          lastFailure = err instanceof Error ? err : new Error(String(err));
+          if (settled >= HEDGE_MAX_ATTEMPTS) fail();
+          else launch();
+        }
+      );
+      launchTimer = setTimeout(launch, HEDGE_INTERVAL_MS);
+    };
+    const deadline = setTimeout(fail, HEDGE_DEADLINE_MS);
+    launch();
   });
 }
 
@@ -254,7 +315,7 @@ async function fetchOnePage(
   query.set("searchDay", String(searchDay));
   const target = `${paginatedUpstreamBase()}?${query.toString()}`;
 
-  const response = await fetchWithNode(target, { method: "GET" });
+  const response = await hedgedRequest(target);
   const text = await response.text();
   if (!response.ok) {
     throw new Error(`Upstream failed (${response.status})`);

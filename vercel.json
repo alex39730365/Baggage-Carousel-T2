@@ -1,7 +1,8 @@
 {
+  "regions": ["icn1"],
   "functions": {
     "api/baggage-arrivals.ts": {
-      "maxDuration": 30
+      "maxDuration": 60
     }
   },
   "rewrites": [
